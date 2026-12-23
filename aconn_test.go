@@ -85,6 +85,9 @@ func TestSimultaneousWSTCPKCPServerAndShutdown(t *testing.T) {
 	srv := NewServer(handler,
 		WithWS("127.0.0.1:0", "/ws",
 			WithWSTLS(srvTLS),
+			WithWSRoute("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			}),
 			WithWSUpgradeHook(func(r *http.Request) (any, int, error) {
 				if r.Header.Get("X-Token") != "valid" {
 					return nil, http.StatusUnauthorized, errors.New("missing token")
@@ -105,6 +108,17 @@ func TestSimultaneousWSTCPKCPServerAndShutdown(t *testing.T) {
 	wsAddr := srv.Addr(TransportWS).String()
 	tcpAddr := srv.Addr(TransportTCP).String()
 	kcpAddr := srv.Addr(TransportKCP).String()
+
+	// 0) Extra HTTP route (/readyz) mounted on the same WSS listener
+	httpCli := &http.Client{Transport: &http.Transport{TLSClientConfig: cliTLS}, Timeout: 3 * time.Second}
+	resp, err := httpCli.Get("https://" + wsAddr + "/readyz")
+	if err != nil {
+		t.Fatalf("GET /readyz failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 from /readyz, got %d", resp.StatusCode)
+	}
 
 	// 1) Unauthorized WS upgrade rejected before OnOpen
 	if _, err := DialWS(context.Background(), "wss://"+wsAddr+"/ws", WithDialTLS(cliTLS)); err == nil {
@@ -289,7 +303,7 @@ func TestSlowConsumerBackpressurePolicies(t *testing.T) {
 		cfg := defaultServerConfig()
 		cfg.sendQueueSize = 2
 		cfg.slowPolicy = SlowConsumerDrop
-		c := newConn(context.Background(), 1, TransportTCP, p1, streamWireAdapter{codec: LengthPrefixed32()}, &cfg, nil)
+		c := newConn(context.Background(), 1, TransportTCP, p1, &streamWireAdapter{codec: LengthPrefixed32()}, &cfg, nil)
 		defer c.Close()
 
 		// Without writeLoop running, sendCh fills deterministically after 2 packets
@@ -315,7 +329,7 @@ func TestSlowConsumerBackpressurePolicies(t *testing.T) {
 		cfg := defaultServerConfig()
 		cfg.sendQueueSize = 1
 		cfg.slowPolicy = SlowConsumerClose
-		c := newConn(context.Background(), 2, TransportTCP, p1, streamWireAdapter{codec: LengthPrefixed32()}, &cfg, nil)
+		c := newConn(context.Background(), 2, TransportTCP, p1, &streamWireAdapter{codec: LengthPrefixed32()}, &cfg, nil)
 		defer c.Close()
 
 		if err := c.Send([]byte("a")); err != nil {

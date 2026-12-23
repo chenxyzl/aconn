@@ -2,6 +2,7 @@ package aconn
 
 import (
 	"crypto/tls"
+	"errors"
 	"net/http"
 	"time"
 
@@ -13,24 +14,25 @@ import (
 // Any non-nil userData returned is attached to the Conn before Handler.OnOpen is called.
 type WSUpgradeHook func(r *http.Request) (userData any, statusCode int, err error)
 
+type tlsFiles struct{ cert, key string }
+
 type wsConfig struct {
 	enabled           bool
 	addr              string
 	path              string
 	tlsConfig         *tls.Config
-	tlsCertFile       string
-	tlsKeyFile        string
+	files             *tlsFiles
 	upgradeHook       WSUpgradeHook
+	routes            map[string]http.HandlerFunc
 	readHeaderTimeout time.Duration
 }
 
 type tcpConfig struct {
-	enabled     bool
-	addr        string
-	tlsConfig   *tls.Config
-	tlsCertFile string
-	tlsKeyFile  string
-	keepAlive   time.Duration
+	enabled   bool
+	addr      string
+	tlsConfig *tls.Config
+	files     *tlsFiles
+	keepAlive time.Duration
 }
 
 type kcpConfig struct {
@@ -79,10 +81,10 @@ type KCPOption func(*kcpConfig)
 
 // WithWS enables the WebSocket (WS/WSS) listener at addr and HTTP path (default "/ws").
 func WithWS(addr, path string, opts ...WSOption) ServerOption {
+	if path == "" {
+		path = "/ws"
+	}
 	return func(c *serverConfig) {
-		if path == "" {
-			path = "/ws"
-		}
 		c.ws = wsConfig{
 			enabled:           true,
 			addr:              addr,
@@ -103,13 +105,25 @@ func WithWSTLS(cfg *tls.Config) WSOption {
 
 func WithWSTLSFiles(certFile, keyFile string) WSOption {
 	return func(c *wsConfig) {
-		c.tlsCertFile = certFile
-		c.tlsKeyFile = keyFile
+		c.files = &tlsFiles{cert: certFile, key: keyFile}
 	}
 }
 
 func WithWSUpgradeHook(hook WSUpgradeHook) WSOption {
 	return func(c *wsConfig) { c.upgradeHook = hook }
+}
+
+// WithWSRoute mounts an extra HTTP route (e.g. "/readyz" or "/healthz") on the WebSocket HTTP listener.
+func WithWSRoute(pattern string, handler http.HandlerFunc) WSOption {
+	return func(c *wsConfig) {
+		if pattern == "" || handler == nil {
+			return
+		}
+		if c.routes == nil {
+			c.routes = make(map[string]http.HandlerFunc)
+		}
+		c.routes[pattern] = handler
+	}
 }
 
 func WithWSReadHeaderTimeout(d time.Duration) WSOption {
@@ -142,8 +156,7 @@ func WithTCPTLS(cfg *tls.Config) TCPOption {
 
 func WithTCPTLSFiles(certFile, keyFile string) TCPOption {
 	return func(c *tcpConfig) {
-		c.tlsCertFile = certFile
-		c.tlsKeyFile = keyFile
+		c.files = &tlsFiles{cert: certFile, key: keyFile}
 	}
 }
 
@@ -222,7 +235,7 @@ func WithSlowConsumerPolicy(policy SlowConsumerPolicy) ServerOption {
 	return func(c *serverConfig) { c.slowPolicy = policy }
 }
 
-func resolveTLSConfig(cfg *tls.Config, certFile, keyFile string) (*tls.Config, error) {
+func resolveTLSConfig(cfg *tls.Config, files *tlsFiles) (*tls.Config, error) {
 	if cfg != nil {
 		cp := cfg.Clone()
 		if cp.MinVersion == 0 {
@@ -230,15 +243,18 @@ func resolveTLSConfig(cfg *tls.Config, certFile, keyFile string) (*tls.Config, e
 		}
 		return cp, nil
 	}
-	if certFile != "" && keyFile != "" {
-		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
-		if err != nil {
-			return nil, err
-		}
-		return &tls.Config{
-			MinVersion:   tls.VersionTLS12,
-			Certificates: []tls.Certificate{cert},
-		}, nil
+	if files == nil {
+		return nil, nil
 	}
-	return nil, nil
+	if files.cert == "" || files.key == "" {
+		return nil, errors.New("aconn: TLS requires both certificate and key files")
+	}
+	cert, err := tls.LoadX509KeyPair(files.cert, files.key)
+	if err != nil {
+		return nil, err
+	}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}, nil
 }

@@ -2,6 +2,7 @@ package aconn
 
 import (
 	"context"
+	"io"
 	"net"
 	"sync/atomic"
 	"time"
@@ -23,33 +24,24 @@ type Conn interface {
 	SetUserData(v any)
 }
 
+type frameKind uint8
+
+const (
+	dataFrame frameKind = iota
+	controlFrame
+	closeFrame
+)
+
 type outboundFrame struct {
 	data []byte
-	raw  bool // true for raw WebSocket control frames (Pong/Close) already framed by wsutil
+	kind frameKind
 }
 
 type wireAdapter interface {
-	readPacket(raw net.Conn, controlWriter *controlQueueWriter, deadline time.Time, maxBytes int) ([]byte, error)
+	readPacket(raw net.Conn, controlWriter io.Writer, maxBytes int) ([]byte, error)
 	encodePayload(payload []byte, maxBytes int) (outboundFrame, error)
-	writeBatch(raw net.Conn, batch []outboundFrame, deadline time.Time) error
-}
-
-// controlQueueWriter routes WebSocket control frames (Pong/Close) generated during read
-// into the exact same single-writer outbound queue, keeping net.Conn.Write strictly single-writer.
-type controlQueueWriter struct {
-	c *connImpl
-}
-
-func (w *controlQueueWriter) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	cp := make([]byte, len(p))
-	copy(cp, p)
-	if err := w.c.enqueue(outboundFrame{data: cp, raw: true}); err != nil {
-		return 0, err
-	}
-	return len(p), nil
+	writeFrame(raw net.Conn, frame outboundFrame) error
+	writeBatch(raw net.Conn, batch []outboundFrame) error
 }
 
 type connImpl struct {
@@ -60,7 +52,6 @@ type connImpl struct {
 	ctx          context.Context
 	cancel       context.CancelFunc
 	sendCh       chan outboundFrame
-	doneCh       chan struct{}
 	writeDone    chan struct{}
 	closed       atomic.Bool
 	userData     atomic.Pointer[any]
@@ -88,7 +79,6 @@ func newConn(
 		ctx:          ctx,
 		cancel:       cancel,
 		sendCh:       make(chan outboundFrame, cfg.sendQueueSize),
-		doneCh:       make(chan struct{}),
 		writeDone:    make(chan struct{}),
 		maxBytes:     cfg.maxPacketSize,
 		readTimeout:  cfg.readTimeout,
@@ -134,13 +124,14 @@ func (c *connImpl) Send(payload []byte) error {
 }
 
 func (c *connImpl) enqueue(frame outboundFrame) error {
-	select {
-	case <-c.doneCh:
+	if c.ctx.Err() != nil {
 		return ErrClosed
-	default:
+	}
+	if frame.kind == closeFrame {
+		return queueClose(c.sendCh, frame, c.ctx.Done(), c.writeTimeout)
 	}
 	select {
-	case <-c.doneCh:
+	case <-c.ctx.Done():
 		return ErrClosed
 	case c.sendCh <- frame:
 		return nil
@@ -156,68 +147,89 @@ func (c *connImpl) Close() error {
 	if !c.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	close(c.doneCh)
 	c.cancel()
 	return c.raw.Close()
 }
 
 const maxWriteBatch = 64
 
+// Only the writer consumes sendCh. Snapshot the queued count to size
+// the scratch space without waiting for more frames.
+func (c *connImpl) collectBatch(batch []outboundFrame, first outboundFrame, n int) []outboundFrame {
+	if cap(batch) < n {
+		batch = make([]outboundFrame, 0, n)
+	}
+	batch = append(batch[:0], first)
+	for len(batch) < n && batch[len(batch)-1].kind != closeFrame {
+		batch = append(batch, <-c.sendCh)
+	}
+	return batch
+}
+
 func (c *connImpl) writeLoop() {
 	defer close(c.writeDone)
-	batch := make([]outboundFrame, 0, maxWriteBatch)
+	defer c.Close()
+	var batch []outboundFrame
 	for {
+		var first outboundFrame
 		select {
-		case <-c.doneCh:
+		case <-c.ctx.Done():
 			return
-		case first := <-c.sendCh:
-			batch = append(batch[:0], first)
-			for len(batch) < maxWriteBatch {
-				select {
-				case next := <-c.sendCh:
-					batch = append(batch, next)
-				default:
-					goto flush
-				}
-			}
-		flush:
-			var deadline time.Time
-			if c.writeTimeout > 0 {
-				deadline = time.Now().Add(c.writeTimeout)
-			}
-			if err := c.adapter.writeBatch(c.raw, batch, deadline); err != nil {
-				_ = c.Close()
+		case first = <-c.sendCh:
+		}
+
+		if c.writeTimeout > 0 {
+			if err := c.raw.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
 				return
 			}
+		}
+
+		pending := len(c.sendCh)
+		if pending == 0 || first.kind == closeFrame {
+			if err := c.adapter.writeFrame(c.raw, first); err != nil || first.kind == closeFrame {
+				return
+			}
+			continue
+		}
+
+		batch = c.collectBatch(batch, first, min(pending+1, maxWriteBatch))
+		terminal := batch[len(batch)-1].kind == closeFrame
+		err := c.adapter.writeBatch(c.raw, batch)
+		clear(batch)
+		if err != nil || terminal {
+			return
+		}
+	}
+}
+
+func (c *connImpl) readLoop(handler Handler) error {
+	ctrl := wsControlWriter(c.enqueue)
+	for {
+		if c.readTimeout > 0 {
+			if err := c.raw.SetReadDeadline(time.Now().Add(c.readTimeout)); err != nil {
+				return err
+			}
+		}
+		payload, err := c.adapter.readPacket(c.raw, ctrl, c.maxBytes)
+		if err != nil {
+			return err
+		}
+		if err := handler.OnPacket(c, payload); err != nil {
+			return err
 		}
 	}
 }
 
 func (c *connImpl) run(handler Handler) {
 	go c.writeLoop()
-	if err := handler.OnOpen(c); err != nil {
-		_ = c.Close()
-		<-c.writeDone
-		return
-	}
-	ctrl := &controlQueueWriter{c: c}
+	opened := handler.OnOpen(c) == nil
 	var readErr error
-	for {
-		var deadline time.Time
-		if c.readTimeout > 0 {
-			deadline = time.Now().Add(c.readTimeout)
-		}
-		payload, err := c.adapter.readPacket(c.raw, ctrl, deadline, c.maxBytes)
-		if err != nil {
-			readErr = err
-			break
-		}
-		if err := handler.OnPacket(c, payload); err != nil {
-			readErr = err
-			break
-		}
+	if opened {
+		readErr = c.readLoop(handler)
 	}
 	_ = c.Close()
 	<-c.writeDone
-	handler.OnClose(c, readErr)
+	if opened {
+		handler.OnClose(c, readErr)
+	}
 }

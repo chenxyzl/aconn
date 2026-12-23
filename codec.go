@@ -23,10 +23,22 @@ func LengthPrefixed32() Codec {
 }
 
 func (lengthPrefixed32Codec) ReadPacket(r io.Reader, maxBytes int) ([]byte, error) {
+	return readLengthPrefixed32(r, maxBytes, new([4]byte))
+}
+
+// The built-in codec can reuse a connection's private header. Custom codecs
+// keep complete control of their framing and payload ownership.
+func readStreamPacket(codec Codec, r io.Reader, maxBytes int, hdr *[4]byte) ([]byte, error) {
+	if _, ok := codec.(lengthPrefixed32Codec); ok {
+		return readLengthPrefixed32(r, maxBytes, hdr)
+	}
+	return codec.ReadPacket(r, maxBytes)
+}
+
+func readLengthPrefixed32(r io.Reader, maxBytes int, hdr *[4]byte) ([]byte, error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxPacketSize
 	}
-	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return nil, err
 	}
@@ -34,7 +46,7 @@ func (lengthPrefixed32Codec) ReadPacket(r io.Reader, maxBytes int) ([]byte, erro
 	if n == 0 {
 		return nil, ErrEmptyPacket
 	}
-	if int(n) > maxBytes {
+	if uint64(n) > uint64(maxBytes) {
 		return nil, ErrPacketTooLarge
 	}
 	buf := make([]byte, n)

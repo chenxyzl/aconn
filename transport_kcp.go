@@ -4,17 +4,16 @@ import (
 	kcp "github.com/xtaci/kcp-go/v5"
 )
 
-func (s *Server) bindKCP() (*kcp.Listener, error) {
+func (s *serverRun) bindKCP() (*kcp.Listener, error) {
 	block, err := NewKCPBlockCrypt(s.cfg.kcp.secret)
 	if err != nil {
 		return nil, err
 	}
-	return kcp.ListenWithOptions(s.cfg.kcp.addr, block, s.cfg.kcp.dataShards, s.cfg.kcp.parityShards)
+	cfg := s.cfg.kcp
+	return kcp.ListenWithOptions(cfg.addr, block, cfg.dataShards, cfg.parityShards)
 }
 
-func (s *Server) acceptKCP(ln *kcp.Listener) {
-	defer s.wg.Done()
-	adapter := streamWireAdapter{codec: s.cfg.codec}
+func (s *serverRun) acceptKCP(ln *kcp.Listener) {
 	for {
 		sess, err := ln.AcceptKCP()
 		if err != nil {
@@ -23,10 +22,6 @@ func (s *Server) acceptKCP(ln *kcp.Listener) {
 		if s.cfg.kcp.configure != nil {
 			s.cfg.kcp.configure(sess)
 		}
-		s.wg.Add(1)
-		go func(udps *kcp.UDPSession) {
-			defer s.wg.Done()
-			s.serveConn(TransportKCP, udps, adapter, nil)
-		}(sess)
+		s.wg.Go(func() { s.serveConn(TransportKCP, sess, &streamWireAdapter{codec: s.cfg.codec}, nil) })
 	}
 }

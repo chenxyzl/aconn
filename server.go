@@ -10,35 +10,34 @@ import (
 	kcp "github.com/xtaci/kcp-go/v5"
 )
 
-const (
-	stateIdle int32 = iota
-	stateRunning
-	stateClosed
-)
-
-// Server accepts binary packet connections simultaneously over any combination of
-// WebSocket (WS/WSS), TCP (/TLS), and KCP (/UDP+AES+FEC) with zero user-space mutexes.
+// Server accepts WS, TCP and KCP connections through a common Handler.
 type Server struct {
 	cfg     serverConfig
 	handler Handler
+	run     atomic.Pointer[serverRun]
+}
 
-	state      atomic.Int32
-	nextConnID atomic.Uint64
-	wsConns    atomic.Int64
-	tcpConns   atomic.Int64
-	kcpConns   atomic.Int64
+// Each Start attempt owns its resources. Shutdown may cancel ctx even
+// during binding. Only a failed attempt can be replaced.
+type serverRun struct {
+	cfg     *serverConfig
+	handler Handler
+	ctx     context.Context
+	cancel  context.CancelFunc
+	done    chan struct{}
+	wg      sync.WaitGroup
 
-	rootCtx    context.Context
-	rootCancel context.CancelFunc
-	wg         sync.WaitGroup
+	// Publish the complete listener set in one step after all binds succeed.
+	listeners atomic.Pointer[listeners]
 
-	wsLn    net.Listener
-	wsSrv   *http.Server
-	tcpLn   net.Listener
-	kcpLn   *kcp.Listener
-	wsAddr  net.Addr
-	tcpAddr net.Addr
-	kcpAddr net.Addr
+	nextConnID                  atomic.Uint64
+	wsConns, tcpConns, kcpConns atomic.Int64
+}
+
+type listeners struct {
+	ws, tcp net.Listener
+	kcp     *kcp.Listener
+	http    *http.Server
 }
 
 // NewServer constructs a multi-protocol Server with the given Handler and options.
@@ -58,143 +57,139 @@ func NewServer(handler Handler, opts ...ServerOption) *Server {
 	}
 }
 
-// Start binds all enabled listeners (WS, TCP, KCP) and begins accepting connections.
-// If any listener fails to bind, already-bound listeners are rolled back and an error is returned.
+// Start binds all enabled listeners before accepting connections.
+// Canceling ctx initiates shutdown. Call Shutdown to wait for completion.
 func (s *Server) Start(ctx context.Context) error {
 	if !s.cfg.ws.enabled && !s.cfg.tcp.enabled && !s.cfg.kcp.enabled {
 		return ErrNoTransportEnabled
 	}
-	if !s.state.CompareAndSwap(stateIdle, stateRunning) {
-		return ErrAlreadyStarted
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	s.rootCtx, s.rootCancel = context.WithCancel(ctx)
-
-	rollback := func() {
-		if s.wsLn != nil {
-			_ = s.wsLn.Close()
-			s.wsLn = nil
-			s.wsSrv = nil
-			s.wsAddr = nil
-		}
-		if s.tcpLn != nil {
-			_ = s.tcpLn.Close()
-			s.tcpLn = nil
-			s.tcpAddr = nil
-		}
-		if s.kcpLn != nil {
-			_ = s.kcpLn.Close()
-			s.kcpLn = nil
-			s.kcpAddr = nil
-		}
-		s.rootCancel()
-		s.state.Store(stateIdle)
+	ctx, cancel := context.WithCancel(ctx)
+	r := &serverRun{
+		cfg:     &s.cfg,
+		handler: s.handler,
+		ctx:     ctx,
+		cancel:  cancel,
+		done:    make(chan struct{}),
+	}
+	if !s.run.CompareAndSwap(nil, r) {
+		cancel()
+		return ErrAlreadyStarted
 	}
 
-	if s.cfg.ws.enabled {
-		ln, srv, err := s.bindWS()
-		if err != nil {
-			rollback()
-			return err
-		}
-		s.wsLn = ln
-		s.wsSrv = srv
-		s.wsAddr = ln.Addr()
+	var l listeners
+	if err := r.bind(&l); err != nil {
+		cancel()
+		l.close()
+		close(r.done)
+		s.run.Store(nil)
+		return err
 	}
-	if s.cfg.tcp.enabled {
-		ln, err := s.bindTCP()
-		if err != nil {
-			rollback()
-			return err
-		}
-		s.tcpLn = ln
-		s.tcpAddr = ln.Addr()
+	r.listeners.Store(&l)
+	if l.ws != nil {
+		r.wg.Go(func() { _ = l.http.Serve(l.ws) })
 	}
-	if s.cfg.kcp.enabled {
-		ln, err := s.bindKCP()
-		if err != nil {
-			rollback()
-			return err
-		}
-		s.kcpLn = ln
-		s.kcpAddr = ln.Addr()
+	if l.tcp != nil {
+		r.wg.Go(func() { r.acceptTCP(l.tcp) })
+	}
+	if l.kcp != nil {
+		r.wg.Go(func() { r.acceptKCP(l.kcp) })
 	}
 
-	if s.wsSrv != nil {
-		s.wg.Add(1)
-		go func(srv *http.Server, ln net.Listener) {
-			defer s.wg.Done()
-			_ = srv.Serve(ln)
-		}(s.wsSrv, s.wsLn)
+	// Register only after launching all accept loops. An earlier cancellation
+	// also triggers this callback, without racing Wait against the first Go.
+	context.AfterFunc(ctx, func() {
+		l.close()
+		r.wg.Wait()
+		close(r.done)
+	})
+	return nil
+}
+
+func (r *serverRun) bind(l *listeners) error {
+	var err error
+	if r.cfg.ws.enabled {
+		l.ws, l.http, err = r.bindWS()
+		if err != nil {
+			return err
+		}
 	}
-	if s.tcpLn != nil {
-		s.wg.Add(1)
-		go s.acceptTCP(s.tcpLn)
+	if r.cfg.tcp.enabled {
+		cfg := r.cfg.tcp
+		l.tcp, err = listenTCP(cfg.addr, cfg.tlsConfig, cfg.files)
+		if err != nil {
+			return err
+		}
 	}
-	if s.kcpLn != nil {
-		s.wg.Add(1)
-		go s.acceptKCP(s.kcpLn)
+	if r.cfg.kcp.enabled {
+		l.kcp, err = r.bindKCP()
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// Serve starts all enabled listeners, blocks until ctx is canceled, and then performs Shutdown.
+func (l *listeners) close() {
+	if l.tcp != nil {
+		_ = l.tcp.Close()
+	}
+	if l.kcp != nil {
+		_ = l.kcp.Close()
+	}
+	if l.ws != nil {
+		_ = l.ws.Close()
+		_ = l.http.Shutdown(context.Background())
+	}
+}
+
+// Serve starts the server and waits for shutdown to finish.
 func (s *Server) Serve(ctx context.Context) error {
 	if err := s.Start(ctx); err != nil {
 		return err
 	}
-	<-s.rootCtx.Done()
-	return s.Shutdown(context.Background())
+	<-s.run.Load().done
+	return nil
 }
 
-// Shutdown stops all listeners, closes all active connections via root context cancellation,
-// and waits for accept/read/write goroutines to finish or ctx to expire.
+// Shutdown requests shutdown once and waits for all connections to exit.
+// A timeout only limits this caller's wait. Later calls can keep waiting.
 func (s *Server) Shutdown(ctx context.Context) error {
-	if s.state.Swap(stateClosed) != stateRunning {
+	r := s.run.Load()
+	if r == nil {
 		return nil
 	}
+	r.cancel()
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if s.wsSrv != nil {
-		_ = s.wsSrv.Shutdown(ctx)
-	}
-	if s.tcpLn != nil {
-		_ = s.tcpLn.Close()
-	}
-	if s.kcpLn != nil {
-		_ = s.kcpLn.Close()
-	}
-	// Trigger context.AfterFunc on every active Conn to unblock read/write loops without any lock.
-	s.rootCancel()
-
-	done := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(done)
-	}()
 	select {
-	case <-done:
+	case <-r.done:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-// Addr returns the bound network address for the requested transport, or nil if not enabled/started.
+// Addr returns the bound address while the requested transport is running.
 func (s *Server) Addr(t Transport) net.Addr {
-	if s.state.Load() == stateIdle {
+	r := s.run.Load()
+	if r == nil || r.ctx.Err() != nil {
 		return nil
 	}
-	switch t {
-	case TransportWS:
-		return s.wsAddr
-	case TransportTCP:
-		return s.tcpAddr
-	case TransportKCP:
-		return s.kcpAddr
+	l := r.listeners.Load()
+	if l == nil {
+		return nil
+	}
+	switch {
+	case t == TransportWS && l.ws != nil:
+		return l.ws.Addr()
+	case t == TransportTCP && l.tcp != nil:
+		return l.tcp.Addr()
+	case t == TransportKCP && l.kcp != nil:
+		return l.kcp.Addr()
 	default:
 		return nil
 	}
@@ -202,9 +197,13 @@ func (s *Server) Addr(t Transport) net.Addr {
 
 // Stats returns active connection counts per transport.
 func (s *Server) Stats() Stats {
-	wsN := s.wsConns.Load()
-	tcpN := s.tcpConns.Load()
-	kcpN := s.kcpConns.Load()
+	r := s.run.Load()
+	if r == nil {
+		return Stats{}
+	}
+	wsN := r.wsConns.Load()
+	tcpN := r.tcpConns.Load()
+	kcpN := r.kcpConns.Load()
 	return Stats{
 		WS:    wsN,
 		TCP:   tcpN,
@@ -213,36 +212,36 @@ func (s *Server) Stats() Stats {
 	}
 }
 
-func (s *Server) counterFor(t Transport) *atomic.Int64 {
+func (r *serverRun) counterFor(t Transport) *atomic.Int64 {
 	switch t {
 	case TransportWS:
-		return &s.wsConns
+		return &r.wsConns
 	case TransportTCP:
-		return &s.tcpConns
+		return &r.tcpConns
 	case TransportKCP:
-		return &s.kcpConns
+		return &r.kcpConns
 	default:
 		return nil
 	}
 }
 
-func (s *Server) serveConn(transport Transport, raw net.Conn, adapter wireAdapter, initialUserData any) {
-	if s.state.Load() != stateRunning {
+func (r *serverRun) serveConn(transport Transport, raw net.Conn, adapter wireAdapter, initialUserData any) {
+	if r.ctx.Err() != nil {
 		_ = raw.Close()
 		return
 	}
-	counter := s.counterFor(transport)
+	counter := r.counterFor(transport)
 	if counter != nil {
 		counter.Add(1)
 		defer counter.Add(-1)
 	}
-	id := s.nextConnID.Add(1)
-	c := newConn(s.rootCtx, id, transport, raw, adapter, &s.cfg, initialUserData)
-	// Automatically close this connection when Server.Shutdown cancels rootCtx (zero connection map lock).
-	stopAfter := context.AfterFunc(s.rootCtx, func() {
+	id := r.nextConnID.Add(1)
+	c := newConn(r.ctx, id, transport, raw, adapter, r.cfg, initialUserData)
+
+	stopAfter := context.AfterFunc(r.ctx, func() {
 		_ = c.Close()
 	})
 	defer stopAfter()
 
-	c.run(s.handler)
+	c.run(r.handler)
 }

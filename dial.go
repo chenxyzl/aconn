@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"io"
 	"net"
 	"net/http"
 	"time"
@@ -120,8 +119,9 @@ func DialWS(ctx context.Context, rawURL string, opts ...DialOption) (*ClientConn
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, cancel := context.WithTimeout(ctx, cfg.timeout)
+	defer cancel()
 	d := ws.Dialer{
-		Timeout:   cfg.timeout,
 		TLSConfig: cfg.tlsConfig,
 	}
 	if len(cfg.headers) > 0 {
@@ -131,14 +131,14 @@ func DialWS(ctx context.Context, rawURL string, opts ...DialOption) (*ClientConn
 	if err != nil {
 		return nil, err
 	}
-	c := newClientConn(raw, TransportWS, cfg)
+	var buffered []byte
 	if br != nil {
 		// The upgrade response and first frames can share a TCP read.
 		prefix, _ := br.Peek(br.Buffered())
-		c.reader = io.MultiReader(bytes.NewReader(bytes.Clone(prefix)), raw)
+		buffered = bytes.Clone(prefix)
 		ws.PutReader(br)
 	}
-	return c, nil
+	return newClientConn(raw, TransportWS, cfg, buffered), nil
 }
 
 // DialTCP opens a stream-framed TCP (or TLS 1.2+ when WithDialTLS is set) client connection.
@@ -175,7 +175,7 @@ func DialTCP(ctx context.Context, addr string, opts ...DialOption) (*ClientConn,
 		}
 		conn = tconn
 	}
-	return newClientConn(conn, TransportTCP, cfg), nil
+	return newClientConn(conn, TransportTCP, cfg, nil), nil
 }
 
 // DialKCP opens a stream-framed KCP/UDP client session with optional AES-256 and FEC.
@@ -193,6 +193,9 @@ func DialKCP(ctx context.Context, addr string, opts ...DialOption) (*ClientConn,
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
+	}
+	if host == "" {
+		host = "127.0.0.1"
 	}
 	ip, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
@@ -224,5 +227,14 @@ func DialKCP(ctx context.Context, addr string, opts ...DialOption) (*ClientConn,
 		_ = sess.Close()
 		return nil, err
 	}
-	return newClientConn(sess, TransportKCP, cfg), nil
+	return newClientConn(sess, TransportKCP, cfg, nil), nil
+}
+
+// WithDialSendQueueSize bounds the client's single-writer queue.
+func WithDialSendQueueSize(n int) DialOption {
+	return func(c *dialConfig) {
+		if n > 0 {
+			c.sendQueueSize = n
+		}
+	}
 }

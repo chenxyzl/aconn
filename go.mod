@@ -1,6 +1,6 @@
 module github.com/chenxyzl/aconn
 
-go 1.26.2
+go 1.27.0
 
 require (
 	github.com/gobwas/ws v1.4.0

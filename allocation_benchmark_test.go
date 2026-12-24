@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/gobwas/ws"
+	"github.com/gobwas/ws/wsutil"
 )
 
 // Only the operations exercised below are implemented. No socket I/O.
@@ -30,7 +31,7 @@ func BenchmarkStreamRead(b *testing.B) {
 		raw := new(benchConn)
 		for b.Loop() {
 			raw.src.Reset(encoded)
-			if _, err := a.readPacket(raw, nil, DefaultMaxPacketSize); err != nil {
+			if _, err := a.readPacket(raw, DefaultMaxPacketSize); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -41,9 +42,10 @@ func BenchmarkWSRead(b *testing.B) {
 	benchmarkPayloads(b, func(b *testing.B, payload []byte) {
 		wire := ws.MustCompileFrame(ws.MaskFrame(ws.NewBinaryFrame(payload)))
 		var src bytes.Reader
+		rd := wsutil.Reader{Source: &src, State: ws.StateServerSide, OnIntermediate: wsutil.ControlFrameHandler(io.Discard, ws.StateServerSide)}
 		for b.Loop() {
 			src.Reset(wire)
-			if _, err := readWSMessage(&src, io.Discard, ws.StateServerSide, DefaultMaxPacketSize); err != nil {
+			if _, err := readMessage(&rd, DefaultMaxPacketSize); err != nil {
 				b.Fatal(err)
 			}
 		}

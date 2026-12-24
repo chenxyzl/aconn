@@ -30,14 +30,16 @@ type serverRun struct {
 	// Publish the complete listener set in one step after all binds succeed.
 	listeners atomic.Pointer[listeners]
 
+	slots                       atomic.Int64
 	nextConnID                  atomic.Uint64
 	wsConns, tcpConns, kcpConns atomic.Int64
 }
 
 type listeners struct {
-	ws, tcp net.Listener
-	kcp     *kcp.Listener
-	http    *http.Server
+	ws, tcp                        net.Listener
+	kcp                            *kcp.Listener
+	http                           *http.Server
+	failedWS, failedTCP, failedKCP atomic.Bool
 }
 
 // NewServer constructs a multi-protocol Server with the given Handler and options.
@@ -89,7 +91,11 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 	r.listeners.Store(&l)
 	if l.ws != nil {
-		r.wg.Go(func() { _ = l.http.Serve(l.ws) })
+		r.wg.Go(func() {
+			if err := l.http.Serve(l.ws); err != nil {
+				r.listenerFailed(TransportWS, err)
+			}
+		})
 	}
 	if l.tcp != nil {
 		r.wg.Go(func() { r.acceptTCP(l.tcp) })
@@ -184,11 +190,11 @@ func (s *Server) Addr(t Transport) net.Addr {
 		return nil
 	}
 	switch {
-	case t == TransportWS && l.ws != nil:
+	case t == TransportWS && l.ws != nil && !l.failedWS.Load():
 		return l.ws.Addr()
-	case t == TransportTCP && l.tcp != nil:
+	case t == TransportTCP && l.tcp != nil && !l.failedTCP.Load():
 		return l.tcp.Addr()
-	case t == TransportKCP && l.kcp != nil:
+	case t == TransportKCP && l.kcp != nil && !l.failedKCP.Load():
 		return l.kcp.Addr()
 	default:
 		return nil
@@ -244,4 +250,68 @@ func (r *serverRun) serveConn(transport Transport, raw net.Conn, adapter wireAda
 	defer stopAfter()
 
 	c.run(r.handler)
+}
+
+func (r *serverRun) report(t Transport, err error) {
+	if r.cfg.onError != nil && r.ctx.Err() == nil {
+		r.cfg.onError(t, err)
+	}
+}
+
+// A terminal listener error takes only the affected transport out of service.
+func (r *serverRun) listenerFailed(t Transport, err error) {
+	if r.ctx.Err() != nil {
+		return
+	}
+	if l := r.listeners.Load(); l != nil {
+		switch t {
+		case TransportTCP:
+			if !l.failedTCP.CompareAndSwap(false, true) {
+				return
+			}
+			if l.tcp != nil {
+				_ = l.tcp.Close()
+			}
+		case TransportKCP:
+			if !l.failedKCP.CompareAndSwap(false, true) {
+				return
+			}
+			if l.kcp != nil {
+				_ = l.kcp.Close()
+			}
+		case TransportWS:
+			if !l.failedWS.CompareAndSwap(false, true) {
+				return
+			}
+			if l.ws != nil {
+				_ = l.ws.Close()
+			}
+		}
+	}
+	r.report(t, err)
+}
+
+func (r *serverRun) admit(t Transport) bool {
+	if r.ctx.Err() != nil {
+		return false
+	}
+	if limit := int64(r.cfg.maxConnections); limit > 0 {
+		for {
+			n := r.slots.Load()
+			if n >= limit {
+				r.report(t, ErrConnectionLimit)
+				return false
+			}
+			if r.slots.CompareAndSwap(n, n+1) {
+				break
+			}
+		}
+	}
+	return true
+}
+
+func (r *serverRun) release() {
+	if r.cfg.maxConnections > 0 {
+		r.slots.Add(-1)
+	}
 }

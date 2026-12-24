@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"io"
+	"math"
 
 	kcp "github.com/xtaci/kcp-go/v5"
 )
@@ -49,11 +50,28 @@ func readLengthPrefixed32(r io.Reader, maxBytes int, hdr *[4]byte) ([]byte, erro
 	if uint64(n) > uint64(maxBytes) {
 		return nil, ErrPacketTooLarge
 	}
-	buf := make([]byte, n)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return nil, err
+	return readPayload(r, int(n))
+}
+
+// Keep the small-message fast path. Larger allocations follow actual progress.
+func readPayload(r io.Reader, n int) ([]byte, error) {
+	buf := make([]byte, min(n, DefaultMaxPacketSize))
+	offset := 0
+	for {
+		if _, err := io.ReadFull(r, buf[offset:]); err != nil {
+			if offset > 0 && err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		offset = len(buf)
+		if len(buf) == n {
+			return buf, nil
+		}
+		next := make([]byte, len(buf)+min(len(buf), n-len(buf)))
+		copy(next, buf)
+		buf = next
 	}
-	return buf, nil
 }
 
 func (lengthPrefixed32Codec) EncodePacket(payload []byte, maxBytes int) ([]byte, error) {
@@ -63,7 +81,7 @@ func (lengthPrefixed32Codec) EncodePacket(payload []byte, maxBytes int) ([]byte,
 	if len(payload) == 0 {
 		return nil, ErrEmptyPacket
 	}
-	if len(payload) > maxBytes {
+	if len(payload) > maxBytes || uint64(len(payload)) > math.MaxUint32 || len(payload) > math.MaxInt-4 {
 		return nil, ErrPacketTooLarge
 	}
 	frame := make([]byte, 4+len(payload))

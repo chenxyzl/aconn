@@ -3,19 +3,21 @@ package aconn
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
+	"time"
 )
 
 // One adapter per connection. Only the reader touches header and only
 // the writer touches buffers. Concurrent Send calls only use codec.
 type streamWireAdapter struct {
-	codec   Codec
-	header  [4]byte
-	buffers net.Buffers
+	codec  Codec
+	header [4]byte
+	batchWriter
 }
 
-func (a *streamWireAdapter) readPacket(raw net.Conn, _ io.Writer, maxBytes int) ([]byte, error) {
+func (a *streamWireAdapter) readPacket(raw io.Reader, maxBytes int) ([]byte, error) {
 	return readStreamPacket(a.codec, raw, maxBytes, &a.header)
 }
 
@@ -25,28 +27,6 @@ func (a *streamWireAdapter) encodePayload(payload []byte, maxBytes int) (outboun
 		return outboundFrame{}, err
 	}
 	return outboundFrame{data: frame}, nil
-}
-
-func (*streamWireAdapter) writeFrame(raw net.Conn, frame outboundFrame) error {
-	_, err := raw.Write(frame.data)
-	return err
-}
-
-func (a *streamWireAdapter) writeBatch(raw net.Conn, batch []outboundFrame) error {
-	if cap(a.buffers) < len(batch) {
-		a.buffers = make(net.Buffers, len(batch))
-	}
-	bufs := a.buffers[:len(batch)]
-	for i := range batch {
-		bufs[i] = batch[i].data
-	}
-	// WriteTo advances its receiver, including on partial writes. Keep the
-	// original slice to release every payload reference and restore capacity.
-	a.buffers = bufs
-	_, err := a.buffers.WriteTo(raw)
-	clear(bufs)
-	a.buffers = bufs[:0]
-	return err
 }
 
 func listenTCP(addr string, cfg *tls.Config, files *tlsFiles) (net.Listener, error) {
@@ -65,10 +45,28 @@ func listenTCP(addr string, cfg *tls.Config, files *tlsFiles) (net.Listener, err
 }
 
 func (s *serverRun) acceptTCP(ln net.Listener) {
-	for {
+	var delay time.Duration
+	for s.ctx.Err() == nil {
 		c, err := ln.Accept()
 		if err != nil {
-			return
+			ne, ok := errors.AsType[net.Error](err)
+			if errors.Is(err, net.ErrClosed) || !ok || !ne.Temporary() {
+				s.listenerFailed(TransportTCP, err)
+				return
+			}
+			s.report(TransportTCP, err)
+			delay = min(time.Second, max(5*time.Millisecond, 2*delay))
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			continue
+		}
+		delay = 0
+		if !s.admit(TransportTCP) {
+			_ = c.Close()
+			continue
 		}
 		underlying := c
 		if secure, ok := c.(*tls.Conn); ok {
@@ -82,9 +80,11 @@ func (s *serverRun) acceptTCP(ln net.Listener) {
 			}
 		}
 		s.wg.Go(func() {
+			defer s.release()
 			// Only expose established TLS sessions to application callbacks.
 			if secure, ok := c.(*tls.Conn); ok {
 				if err := s.handshakeTCP(secure); err != nil {
+					s.report(TransportTCP, err)
 					_ = c.Close()
 					return
 				}
@@ -96,9 +96,9 @@ func (s *serverRun) acceptTCP(ln net.Listener) {
 
 func (s *serverRun) handshakeTCP(c *tls.Conn) error {
 	ctx := s.ctx
-	if s.cfg.readTimeout > 0 {
+	if s.cfg.tcp.handshakeTimeout > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, s.cfg.readTimeout)
+		ctx, cancel = context.WithTimeout(ctx, s.cfg.tcp.handshakeTimeout)
 		defer cancel()
 	}
 	return c.HandshakeContext(ctx)

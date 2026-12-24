@@ -3,8 +3,11 @@ package aconn
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"time"
@@ -13,7 +16,21 @@ import (
 	"github.com/gobwas/ws/wsutil"
 )
 
-type wsWireAdapter struct{}
+type wsWireAdapter struct {
+	batchWriter
+	reader wsutil.Reader
+	client bool
+	prefix []byte
+}
+
+func (a *wsWireAdapter) bindControl(send func(outboundFrame) error) {
+	a.init(ws.StateServerSide, send)
+}
+
+func (a *wsWireAdapter) init(state ws.State, send wsControlWriter) {
+	a.client = state.ClientSide()
+	a.reader = wsutil.Reader{State: state, OnIntermediate: wsutil.ControlFrameHandler(send, state)}
+}
 
 // wsutil emits each control reply in one Write. Copy it before handing
 // it to the single writer, since wsutil reuses its buffer on return.
@@ -56,25 +73,29 @@ func queueClose[T any](queue chan<- T, frame T, done <-chan struct{}, timeout ti
 	}
 }
 
-func (wsWireAdapter) readPacket(raw net.Conn, ctrl io.Writer, maxBytes int) ([]byte, error) {
+func (a *wsWireAdapter) readPacket(src io.Reader, maxBytes int) ([]byte, error) {
+	if a.reader.Source == nil {
+		if len(a.prefix) > 0 {
+			src = io.MultiReader(bytes.NewReader(a.prefix), src)
+			a.prefix = nil
+		}
+		a.reader.Source = src
+	}
+	return readMessage(&a.reader, maxBytes)
+}
+
+// Limit the complete binary message, excluding frame headers and control traffic.
+func readMessage(rd *wsutil.Reader, maxBytes int) ([]byte, error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxPacketSize
 	}
-	return readWSMessage(raw, ctrl, ws.StateServerSide, maxBytes)
-}
-
-// Limit decoded message bytes across all fragments. Control frames and
-// framing overhead are independent of the application payload budget.
-func readWSMessage(src io.Reader, dst io.Writer, state ws.State, maxBytes int) ([]byte, error) {
-	control := wsutil.ControlFrameHandler(dst, state)
-	rd := wsutil.Reader{Source: src, State: state, OnIntermediate: control}
 	for {
 		h, err := rd.NextFrame()
 		if err != nil {
 			return nil, err
 		}
 		if h.OpCode.IsControl() {
-			if err := control(h, &rd); err != nil {
+			if err := rd.OnIntermediate(h, rd); err != nil {
 				return nil, err
 			}
 			continue
@@ -89,13 +110,9 @@ func readWSMessage(src io.Reader, dst io.Writer, state ws.State, maxBytes int) (
 			if h.Length == 0 {
 				return nil, ErrEmptyPacket
 			}
-			data := make([]byte, int(h.Length))
-			if _, err := io.ReadFull(&rd, data); err != nil {
-				return nil, err
-			}
-			return data, nil
+			return readPayload(rd, int(h.Length))
 		}
-		data, err := io.ReadAll(io.LimitReader(&rd, int64(maxBytes)+1))
+		data, err := io.ReadAll(io.LimitReader(rd, int64(min(maxBytes, math.MaxInt-1))+1))
 		if len(data) > maxBytes {
 			return nil, ErrPacketTooLarge
 		}
@@ -109,7 +126,7 @@ func readWSMessage(src io.Reader, dst io.Writer, state ws.State, maxBytes int) (
 	}
 }
 
-func (wsWireAdapter) encodePayload(payload []byte, maxBytes int) (outboundFrame, error) {
+func (a *wsWireAdapter) encodePayload(payload []byte, maxBytes int) (outboundFrame, error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxPacketSize
 	}
@@ -119,24 +136,33 @@ func (wsWireAdapter) encodePayload(payload []byte, maxBytes int) (outboundFrame,
 	if len(payload) > maxBytes {
 		return outboundFrame{}, ErrPacketTooLarge
 	}
-	return outboundFrame{data: bytes.Clone(payload)}, nil
-}
-
-func (wsWireAdapter) writeFrame(raw net.Conn, frame outboundFrame) error {
-	if frame.kind == dataFrame {
-		return wsutil.WriteServerBinary(raw, frame.data)
+	// Reserve space for the header and mask in the owned payload allocation.
+	n := len(payload)
+	header := ws.HeaderSize(ws.Header{Length: int64(n), Masked: a.client})
+	if header < 0 || n > math.MaxInt-header {
+		return outboundFrame{}, ErrPacketTooLarge
 	}
-	_, err := raw.Write(frame.data)
-	return err
-}
-
-func (a wsWireAdapter) writeBatch(raw net.Conn, batch []outboundFrame) error {
-	for _, frame := range batch {
-		if err := a.writeFrame(raw, frame); err != nil {
-			return err
-		}
+	data := make([]byte, header+n)
+	data[0] = 0x80 | byte(ws.OpBinary)
+	switch {
+	case n < 126:
+		data[1] = byte(n)
+	case n <= math.MaxUint16:
+		data[1] = 126
+		binary.BigEndian.PutUint16(data[2:], uint16(n))
+	default:
+		data[1] = 127
+		binary.BigEndian.PutUint64(data[2:], uint64(n))
 	}
-	return nil
+	copy(data[header:], payload)
+	if a.client {
+		data[1] |= 0x80
+		var mask [4]byte
+		rand.Read(mask[:])
+		copy(data[header-4:], mask[:])
+		ws.Cipher(data[header:], mask, 0)
+	}
+	return outboundFrame{data: data}, nil
 }
 
 func (s *serverRun) bindWS() (net.Listener, *http.Server, error) {
@@ -150,9 +176,11 @@ func (s *serverRun) bindWS() (net.Listener, *http.Server, error) {
 		return nil, nil, err
 	}
 	httpSrv := &http.Server{
-		Handler:           mux,
-		BaseContext:       func(net.Listener) context.Context { return s.ctx },
-		ReadHeaderTimeout: s.cfg.ws.readHeaderTimeout,
+		Handler:             mux,
+		BaseContext:         func(net.Listener) context.Context { return s.ctx },
+		ReadHeaderTimeout:   cfg.readHeaderTimeout,
+		IdleTimeout:         cfg.idleTimeout,
+		MaxHeaderValueCount: cfg.maxHeaderValues,
 	}
 	return ln, httpSrv, nil
 }
@@ -174,30 +202,17 @@ func (s *serverRun) wsMux() (mux *http.ServeMux, err error) {
 	return mux, nil
 }
 
-// Only upgrades with read-ahead need a wrapper. Drain the HTTP prefix
-// once, then read from the socket without retaining the HTTP buffers.
-type prefixedConn struct {
-	net.Conn
-	prefix []byte
-}
-
-func (c *prefixedConn) Read(p []byte) (int, error) {
-	if len(c.prefix) == 0 {
-		return c.Conn.Read(p)
-	}
-	n := copy(p, c.prefix)
-	c.prefix = c.prefix[n:]
-	if len(c.prefix) == 0 {
-		c.prefix = nil
-	}
-	return n, nil
-}
-
 func (s *serverRun) upgradeWS(w http.ResponseWriter, r *http.Request) {
-	if s.ctx.Err() != nil {
+	if !s.admit(TransportWS) {
 		http.Error(w, "server unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			s.release()
+		}
+	}()
 	var userData any
 	if s.cfg.ws.upgradeHook != nil {
 		ud, code, err := s.cfg.ws.upgradeHook(r)
@@ -212,21 +227,24 @@ func (s *serverRun) upgradeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	// Register before hijacking, while HTTP Shutdown still tracks this handler.
 	s.wg.Add(1)
+	defer s.wg.Done()
 	rawConn, rw, _, err := ws.UpgradeHTTP(r, w)
 	if err != nil {
 		// UpgradeHTTP can reject the handshake after taking ownership from net/http.
 		if rawConn != nil {
 			_ = rawConn.Close()
 		}
-		s.wg.Done()
+		s.report(TransportWS, err)
 		return
 	}
+	adapter := &wsWireAdapter{}
 	if n := rw.Reader.Buffered(); n > 0 {
 		prefix, _ := rw.Reader.Peek(n)
-		rawConn = &prefixedConn{Conn: rawConn, prefix: bytes.Clone(prefix)}
+		adapter.prefix = bytes.Clone(prefix)
 	}
-	go func() {
-		defer s.wg.Done()
-		s.serveConn(TransportWS, rawConn, wsWireAdapter{}, userData)
-	}()
+	handedOff = true
+	s.wg.Go(func() {
+		defer s.release()
+		s.serveConn(TransportWS, rawConn, adapter, userData)
+	})
 }

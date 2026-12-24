@@ -25,14 +25,17 @@ type wsConfig struct {
 	upgradeHook       WSUpgradeHook
 	routes            map[string]http.HandlerFunc
 	readHeaderTimeout time.Duration
+	idleTimeout       time.Duration
+	maxHeaderValues   int
 }
 
 type tcpConfig struct {
-	enabled   bool
-	addr      string
-	tlsConfig *tls.Config
-	files     *tlsFiles
-	keepAlive time.Duration
+	enabled          bool
+	addr             string
+	tlsConfig        *tls.Config
+	files            *tlsFiles
+	keepAlive        time.Duration
+	handshakeTimeout time.Duration
 }
 
 type kcpConfig struct {
@@ -45,15 +48,17 @@ type kcpConfig struct {
 }
 
 type serverConfig struct {
-	ws            wsConfig
-	tcp           tcpConfig
-	kcp           kcpConfig
-	codec         Codec
-	maxPacketSize int
-	readTimeout   time.Duration
-	writeTimeout  time.Duration
-	sendQueueSize int
-	slowPolicy    SlowConsumerPolicy
+	ws             wsConfig
+	tcp            tcpConfig
+	kcp            kcpConfig
+	codec          Codec
+	maxPacketSize  int
+	readTimeout    time.Duration
+	writeTimeout   time.Duration
+	sendQueueSize  int
+	slowPolicy     SlowConsumerPolicy
+	maxConnections int
+	onError        func(Transport, error)
 }
 
 func defaultServerConfig() serverConfig {
@@ -90,6 +95,7 @@ func WithWS(addr, path string, opts ...WSOption) ServerOption {
 			addr:              addr,
 			path:              path,
 			readHeaderTimeout: 5 * time.Second,
+			idleTimeout:       time.Minute,
 		}
 		for _, opt := range opts {
 			if opt != nil {
@@ -138,9 +144,10 @@ func WithWSReadHeaderTimeout(d time.Duration) WSOption {
 func WithTCP(addr string, opts ...TCPOption) ServerOption {
 	return func(c *serverConfig) {
 		c.tcp = tcpConfig{
-			enabled:   true,
-			addr:      addr,
-			keepAlive: 30 * time.Second,
+			enabled:          true,
+			addr:             addr,
+			keepAlive:        30 * time.Second,
+			handshakeTimeout: DefaultDialTimeout,
 		}
 		for _, opt := range opts {
 			if opt != nil {
@@ -257,4 +264,34 @@ func resolveTLSConfig(cfg *tls.Config, files *tlsFiles) (*tls.Config, error) {
 		MinVersion:   tls.VersionTLS12,
 		Certificates: []tls.Certificate{cert},
 	}, nil
+}
+
+// WithMaxConnections limits concurrent sessions across transports, including
+// TCP handshakes and WS upgrades. Nonpositive values mean unlimited.
+func WithMaxConnections(n int) ServerOption { return func(c *serverConfig) { c.maxConnections = n } }
+
+// WithErrorHandler reports listener failures, connection limit rejections,
+// TCP TLS handshake failures and WebSocket protocol upgrade errors.
+// Errors returned by WSUpgradeHook are excluded. Log them in the hook if needed.
+// The callback can run concurrently and must return promptly.
+func WithErrorHandler(fn func(Transport, error)) ServerOption {
+	return func(c *serverConfig) { c.onError = fn }
+}
+
+// WithTCPHandshakeTimeout bounds TLS negotiation independently of packet reads.
+// Nonpositive values disable the handshake deadline.
+func WithTCPHandshakeTimeout(d time.Duration) TCPOption {
+	return func(c *tcpConfig) { c.handshakeTimeout = d }
+}
+
+// WithWSIdleTimeout limits HTTP keep-alive idle time before upgrade.
+func WithWSIdleTimeout(d time.Duration) WSOption { return func(c *wsConfig) { c.idleTimeout = d } }
+
+// WithWSMaxHeaderValues limits HTTP header values. Zero uses net/http's default.
+func WithWSMaxHeaderValues(n int) WSOption {
+	return func(c *wsConfig) {
+		if n >= 0 {
+			c.maxHeaderValues = n
+		}
+	}
 }

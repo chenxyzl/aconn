@@ -36,6 +36,7 @@ const (
 )
 
 var (
+	ErrConnectionLimit        = errors.New("aconn: connection limit reached")
 	ErrClosed                 = errors.New("aconn: connection closed")
 	ErrSendQueueFull          = errors.New("aconn: send queue full")
 	ErrUnsupportedMessageType = errors.New("aconn: unsupported WebSocket message type")

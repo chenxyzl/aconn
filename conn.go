@@ -38,7 +38,7 @@ type outboundFrame struct {
 }
 
 type wireAdapter interface {
-	readPacket(raw net.Conn, controlWriter io.Writer, maxBytes int) ([]byte, error)
+	readPacket(src io.Reader, maxBytes int) ([]byte, error)
 	encodePayload(payload []byte, maxBytes int) (outboundFrame, error)
 	writeFrame(raw net.Conn, frame outboundFrame) error
 	writeBatch(raw net.Conn, batch []outboundFrame) error
@@ -84,6 +84,11 @@ func newConn(
 		readTimeout:  cfg.readTimeout,
 		writeTimeout: cfg.writeTimeout,
 		slowPolicy:   cfg.slowPolicy,
+	}
+	if a, ok := adapter.(interface {
+		bindControl(func(outboundFrame) error)
+	}); ok {
+		a.bindControl(c.enqueue)
 	}
 	if initialUserData != nil {
 		c.SetUserData(initialUserData)
@@ -203,14 +208,13 @@ func (c *connImpl) writeLoop() {
 }
 
 func (c *connImpl) readLoop(handler Handler) error {
-	ctrl := wsControlWriter(c.enqueue)
 	for {
 		if c.readTimeout > 0 {
 			if err := c.raw.SetReadDeadline(time.Now().Add(c.readTimeout)); err != nil {
 				return err
 			}
 		}
-		payload, err := c.adapter.readPacket(c.raw, ctrl, c.maxBytes)
+		payload, err := c.adapter.readPacket(c.raw, c.maxBytes)
 		if err != nil {
 			return err
 		}
@@ -222,14 +226,18 @@ func (c *connImpl) readLoop(handler Handler) error {
 
 func (c *connImpl) run(handler Handler) {
 	go c.writeLoop()
-	opened := handler.OnOpen(c) == nil
 	var readErr error
-	if opened {
-		readErr = c.readLoop(handler)
+	opened := false
+	defer func() {
+		_ = c.Close()
+		<-c.writeDone
+		if opened {
+			handler.OnClose(c, readErr)
+		}
+	}()
+	if err := handler.OnOpen(c); err != nil {
+		return
 	}
-	_ = c.Close()
-	<-c.writeDone
-	if opened {
-		handler.OnClose(c, readErr)
-	}
+	opened = true
+	readErr = c.readLoop(handler)
 }

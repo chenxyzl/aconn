@@ -1,13 +1,11 @@
 package aconn
 
 import (
-	"io"
 	"net"
 	"sync/atomic"
 	"time"
 
 	"github.com/gobwas/ws"
-	"github.com/gobwas/ws/wsutil"
 )
 
 type clientWriteReq struct {
@@ -21,10 +19,8 @@ type clientWriteReq struct {
 // a single background writeLoop over a bounded channel, requiring zero user-space mutexes.
 type ClientConn struct {
 	raw       net.Conn
-	reader    io.Reader
+	adapter   wireAdapter
 	transport Transport
-	codec     Codec
-	header    [4]byte
 	maxBytes  int
 	writeCh   chan clientWriteReq
 	doneCh    chan struct{}
@@ -34,18 +30,23 @@ type ClientConn struct {
 // WrapClientConn wraps an already-established net.Conn as a lock-free ClientConn.
 func WrapClientConn(raw net.Conn, transport Transport, opts ...DialOption) *ClientConn {
 	cfg := applyDialOptions(opts)
-	return newClientConn(raw, transport, cfg)
+	return newClientConn(raw, transport, cfg, nil)
 }
 
-func newClientConn(raw net.Conn, transport Transport, cfg dialConfig) *ClientConn {
+func newClientConn(raw net.Conn, transport Transport, cfg dialConfig, prefix []byte) *ClientConn {
 	c := &ClientConn{
-		reader:    raw,
 		raw:       raw,
 		transport: transport,
-		codec:     cfg.codec,
 		maxBytes:  cfg.maxPacketSize,
 		writeCh:   make(chan clientWriteReq, cfg.sendQueueSize),
 		doneCh:    make(chan struct{}),
+	}
+	if transport == TransportWS {
+		a := &wsWireAdapter{prefix: prefix}
+		a.init(ws.StateClientSide, c.sendControl)
+		c.adapter = a
+	} else {
+		c.adapter = &streamWireAdapter{codec: cfg.codec}
 	}
 	go c.writeLoop()
 	return c
@@ -70,11 +71,7 @@ func (c *ClientConn) write(req clientWriteReq) error {
 	if err := c.raw.SetWriteDeadline(req.deadline); err != nil {
 		return err
 	}
-	if c.transport == TransportWS && req.kind == dataFrame {
-		return wsutil.WriteClientBinary(c.raw, req.data)
-	}
-	_, err := c.raw.Write(req.data)
-	return err
+	return c.adapter.writeFrame(c.raw, req.outboundFrame)
 }
 
 func (c *ClientConn) writeLoop() {
@@ -87,7 +84,7 @@ func (c *ClientConn) writeLoop() {
 			if req.done != nil {
 				req.done <- err
 			}
-			if req.kind == closeFrame || (req.kind == controlFrame && err != nil) {
+			if req.kind == closeFrame || err != nil {
 				_ = c.Close()
 				return
 			}
@@ -108,10 +105,7 @@ func (c *ClientConn) ReadPacket(deadline time.Time, maxBytes int) ([]byte, error
 	if err := c.raw.SetReadDeadline(deadline); err != nil {
 		return nil, err
 	}
-	if c.transport == TransportWS {
-		return readWSMessage(c.reader, wsControlWriter(c.sendControl), ws.StateClientSide, maxBytes)
-	}
-	return readStreamPacket(c.codec, c.raw, maxBytes, &c.header)
+	return c.adapter.readPacket(c.raw, maxBytes)
 }
 
 // WritePacket frames and synchronously writes a binary packet via the single-writer loop.
@@ -119,13 +113,7 @@ func (c *ClientConn) WritePacket(payload []byte, deadline time.Time) error {
 	if c.closed.Load() {
 		return ErrClosed
 	}
-	var frame outboundFrame
-	var err error
-	if c.transport == TransportWS {
-		frame, err = wsWireAdapter{}.encodePayload(payload, c.maxBytes)
-	} else {
-		frame.data, err = c.codec.EncodePacket(payload, c.maxBytes)
-	}
+	frame, err := c.adapter.encodePayload(payload, c.maxBytes)
 	if err != nil {
 		return err
 	}
@@ -136,7 +124,13 @@ func (c *ClientConn) WritePacket(payload []byte, deadline time.Time) error {
 	}
 	select {
 	case <-c.doneCh:
-		return ErrClosed
+		// A failed writer publishes the original error before closing doneCh.
+		select {
+		case err := <-done:
+			return err
+		default:
+			return ErrClosed
+		}
 	case err := <-done:
 		return err
 	}

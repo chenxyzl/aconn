@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gobwas/ws"
+	"github.com/gobwas/ws/wsutil"
 )
 
 func TestWSBufferedWelcome(t *testing.T) {
@@ -89,7 +90,7 @@ func TestWSCloseReply(t *testing.T) {
 			defer close(done)
 			if server {
 				cfg := defaultServerConfig()
-				c := newConn(t.Context(), 1, TransportWS, local, wsWireAdapter{}, &cfg, nil)
+				c := newConn(t.Context(), 1, TransportWS, local, &wsWireAdapter{}, &cfg, nil)
 				c.run(HandlerFuncs{})
 			} else {
 				c := WrapClientConn(local, TransportWS)
@@ -351,4 +352,9 @@ func TestConcurrentShutdown(t *testing.T) {
 	if srv.Addr(TransportTCP) != nil {
 		t.Fatal("still running")
 	}
+}
+
+func readWSMessage(src io.Reader, dst io.Writer, state ws.State, maxBytes int) ([]byte, error) {
+	rd := wsutil.Reader{Source: src, State: state, OnIntermediate: wsutil.ControlFrameHandler(dst, state)}
+	return readMessage(&rd, maxBytes)
 }

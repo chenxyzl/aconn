@@ -36,13 +36,14 @@ const (
 )
 
 var (
-	ErrClosed               = errors.New("aconn: connection closed")
-	ErrSendQueueFull        = errors.New("aconn: send queue full")
-	ErrEmptyPacket          = errors.New("aconn: empty packet")
-	ErrPacketTooLarge       = errors.New("aconn: packet exceeds max size")
-	ErrUnsupportedTransport = errors.New("aconn: unsupported transport")
-	ErrNoTransportEnabled   = errors.New("aconn: at least one transport (WS, TCP, or KCP) must be enabled")
-	ErrAlreadyStarted       = errors.New("aconn: server already started")
+	ErrClosed                 = errors.New("aconn: connection closed")
+	ErrSendQueueFull          = errors.New("aconn: send queue full")
+	ErrUnsupportedMessageType = errors.New("aconn: unsupported WebSocket message type")
+	ErrEmptyPacket            = errors.New("aconn: empty packet")
+	ErrPacketTooLarge         = errors.New("aconn: packet exceeds max size")
+	ErrUnsupportedTransport   = errors.New("aconn: unsupported transport")
+	ErrNoTransportEnabled     = errors.New("aconn: at least one transport (WS, TCP, or KCP) must be enabled")
+	ErrAlreadyStarted         = errors.New("aconn: server already started")
 )
 
 // Stats reports lock-free active connection counts per transport.

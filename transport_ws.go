@@ -80,7 +80,7 @@ func readWSMessage(src io.Reader, dst io.Writer, state ws.State, maxBytes int) (
 			continue
 		}
 		if h.OpCode != ws.OpBinary {
-			return nil, ErrEmptyPacket
+			return nil, ErrUnsupportedMessageType
 		}
 		if h.Length > int64(maxBytes) {
 			return nil, ErrPacketTooLarge
@@ -174,6 +174,25 @@ func (s *serverRun) wsMux() (mux *http.ServeMux, err error) {
 	return mux, nil
 }
 
+// Only upgrades with read-ahead need a wrapper. Drain the HTTP prefix
+// once, then read from the socket without retaining the HTTP buffers.
+type prefixedConn struct {
+	net.Conn
+	prefix []byte
+}
+
+func (c *prefixedConn) Read(p []byte) (int, error) {
+	if len(c.prefix) == 0 {
+		return c.Conn.Read(p)
+	}
+	n := copy(p, c.prefix)
+	c.prefix = c.prefix[n:]
+	if len(c.prefix) == 0 {
+		c.prefix = nil
+	}
+	return n, nil
+}
+
 func (s *serverRun) upgradeWS(w http.ResponseWriter, r *http.Request) {
 	if s.ctx.Err() != nil {
 		http.Error(w, "server unavailable", http.StatusServiceUnavailable)
@@ -193,10 +212,18 @@ func (s *serverRun) upgradeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	// Register before hijacking, while HTTP Shutdown still tracks this handler.
 	s.wg.Add(1)
-	rawConn, _, _, err := ws.UpgradeHTTP(r, w)
+	rawConn, rw, _, err := ws.UpgradeHTTP(r, w)
 	if err != nil {
+		// UpgradeHTTP can reject the handshake after taking ownership from net/http.
+		if rawConn != nil {
+			_ = rawConn.Close()
+		}
 		s.wg.Done()
 		return
+	}
+	if n := rw.Reader.Buffered(); n > 0 {
+		prefix, _ := rw.Reader.Peek(n)
+		rawConn = &prefixedConn{Conn: rawConn, prefix: bytes.Clone(prefix)}
 	}
 	go func() {
 		defer s.wg.Done()

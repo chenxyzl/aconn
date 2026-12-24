@@ -48,13 +48,13 @@ func selfSignedTLSConfig(t *testing.T) (serverTLS, clientTLS *tls.Config) {
 	}
 	pool.AddCert(parsed)
 	return &tls.Config{
-			MinVersion:   tls.VersionTLS12,
-			Certificates: []tls.Certificate{cert},
-		}, &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			RootCAs:    pool,
-			ServerName: "127.0.0.1",
-		}
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}, &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    pool,
+		ServerName: "127.0.0.1",
+	}
 }
 
 func TestSimultaneousWSTCPKCPServerAndShutdown(t *testing.T) {

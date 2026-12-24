@@ -35,6 +35,7 @@ kcp -> hello
 - `Conn.Send` 成功表示消息已进入发送队列。立即调用 `Close` 可能丢弃排队中的消息。需要确认送达时，请等待对端的业务应答。
 - 客户端读写传入 `time.Time{}` 会清除对应方向之前设置的截止时间。`WithDialTimeout` 覆盖 TCP 建连和 TLS 握手。KCP 基于 UDP，拨号成功只表示本地会话已创建，建议为首次读取设置截止时间。
 - 默认单包上限为 64 KiB。WebSocket 按重组后的二进制消息大小计算，控制帧和帧头不计入限额。
+- WebSocket 仅接受非空二进制消息。文本消息返回 `ErrUnsupportedMessageType`，空二进制消息返回 `ErrEmptyPacket`，超限消息返回 `ErrPacketTooLarge`。服务端通过 `OnClose` 通知业务层，客户端通过 `ReadPacket` 返回错误。
 
 ### 服务端（同时监听 WS + TCP + KCP）
 
